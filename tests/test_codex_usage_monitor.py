@@ -78,7 +78,7 @@ class CodexUsageMonitorTests(unittest.TestCase):
         self.assertEqual(result["status"], "no_rate_limits")
         self.assertEqual(self.load_snapshot_rows(), [])
 
-    def test_report_shows_latest_and_recent_history(self) -> None:
+    def test_report_shows_codex_style_summary_and_history(self) -> None:
         self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
         self.copy_fixture("next_cycle.jsonl", "2026/04/17/sample-next.jsonl", 200)
 
@@ -86,10 +86,11 @@ class CodexUsageMonitorTests(unittest.TestCase):
         monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=3900)
 
         output = monitor.render_report(self.data_dir, history_limit=4)
-        self.assertIn("Latest snapshots", output)
+        self.assertIn("OpenAI Codex Usage", output)
+        self.assertIn("5h limit", output)
+        self.assertIn("Weekly limit", output)
         self.assertIn("Recent history", output)
-        self.assertIn("primary", output)
-        self.assertIn("secondary", output)
+        self.assertIn("pre-reset", output)
 
     def test_bootstrap_creates_initial_snapshots_outside_reset_window(self) -> None:
         self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)

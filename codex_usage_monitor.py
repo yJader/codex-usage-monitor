@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -58,6 +59,18 @@ def format_local_timestamp(value: str | int | float | None) -> str:
     return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def format_local_clock(value: str | int | float | None) -> str:
+    if value is None:
+        return "--:--"
+    if isinstance(value, (int, float)):
+        dt = datetime.fromtimestamp(value, tz=timezone.utc)
+    else:
+        dt = parse_timestamp(value)
+        if dt is None:
+            return str(value)
+    return dt.astimezone().strftime("%H:%M")
+
+
 def ensure_directory(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
@@ -74,6 +87,13 @@ def load_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     merged = default.copy()
     merged.update(data)
     return merged
+
+
+def read_codex_version() -> str:
+    version_path = Path.home() / ".codex" / "version.json"
+    payload = load_json_file(version_path, {"latest_version": "unknown"})
+    version = payload.get("latest_version")
+    return str(version) if version else "unknown"
 
 
 def load_config(data_dir: Path, *, create: bool) -> dict[str, Any]:
@@ -409,38 +429,98 @@ def sort_snapshots_desc(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]
     return sorted(snapshots, key=sort_key, reverse=True)
 
 
-def format_latest_table(latest_by_window: list[dict[str, Any]]) -> str:
-    header = (
-        "window    used%   used(+plus)  remain(+plus)  reset_at                 plan"
+def render_progress_bar(left_percent: float, width: int = 20) -> str:
+    clamped = clamp_percent(left_percent)
+    filled = int(round(clamped / 100.0 * width))
+    filled = max(0, min(width, filled))
+    return "[" + ("█" * filled) + ("░" * (width - filled)) + "]"
+
+
+def window_display_name(window_name: str) -> str:
+    if window_name == "primary":
+        return "5h limit"
+    if window_name == "secondary":
+        return "Weekly limit"
+    return window_name
+
+
+def capture_reason_display_name(value: str) -> str:
+    if value == "install":
+        return "install"
+    if value == "pre_reset":
+        return "pre-reset"
+    return value
+
+
+def pad_box_line(content: str, width: int) -> str:
+    return f"│ {content.ljust(width - 4)} │"
+
+
+def build_summary_line(label: str, value: str, width: int) -> str:
+    return pad_box_line(f" {label:<28} {value}", width)
+
+
+def format_limit_line(item: dict[str, Any]) -> str:
+    used_percent = float(item.get("used_percent", 0.0))
+    left_percent = clamp_percent(100.0 - used_percent)
+    remaining_plus = float(item.get("remaining_plus_units", 0.0))
+    return (
+        f"{render_progress_bar(left_percent)} "
+        f"{left_percent:.0f}% left, {remaining_plus:.1f} Plus left "
+        f"(resets {format_local_clock(item.get('resets_at'))})"
     )
+
+
+def format_history_table(items: list[dict[str, Any]]) -> str:
+    header = "captured_at   reason     window         used   left   plus-left  resets  plan"
     rows = [header, "-" * len(header)]
-    for item in latest_by_window:
+    for item in items:
+        used_percent = float(item.get("used_percent", 0.0))
+        left_percent = clamp_percent(100.0 - used_percent)
         rows.append(
-            f"{str(item.get('window', '-')):<9}"
-            f"{float(item.get('used_percent', 0.0)):>5.1f}%  "
-            f"{float(item.get('used_plus_units', 0.0)):>11.2f}  "
-            f"{float(item.get('remaining_plus_units', 0.0)):>13.2f}  "
-            f"{format_local_timestamp(item.get('resets_at')):<24}"
+            f"{format_local_clock(item.get('captured_at')):<13}"
+            f"{capture_reason_display_name(str(item.get('capture_reason', '-'))):<11}"
+            f"{window_display_name(str(item.get('window', '-'))):<15}"
+            f"{used_percent:>5.1f}%  "
+            f"{left_percent:>5.1f}%  "
+            f"{float(item.get('remaining_plus_units', 0.0)):>9.1f}  "
+            f"{format_local_clock(item.get('resets_at')):<6}"
             f"{str(item.get('plan_type', '-'))}"
         )
     return "\n".join(rows)
 
 
-def format_history_table(items: list[dict[str, Any]]) -> str:
-    header = (
-        "captured_at              window    used%   used(+plus)  remain(+plus)  reset_at                 plan"
+def render_codex_style_summary(latest_by_window: list[dict[str, Any]]) -> str:
+    width = min(max(shutil.get_terminal_size(fallback=(96, 24)).columns, 76), 110)
+    version = read_codex_version()
+    plan_type = next((str(item.get("plan_type", "-")) for item in latest_by_window if item.get("plan_type")), "-")
+    plus_multiplier = next(
+        (float(item.get("plus_multiplier", 0.0)) for item in latest_by_window if item.get("plus_multiplier") is not None),
+        20.0,
     )
-    rows = [header, "-" * len(header)]
-    for item in items:
-        rows.append(
-            f"{format_local_timestamp(item.get('captured_at')):<24}"
-            f"{str(item.get('window', '-')):<9}"
-            f"{float(item.get('used_percent', 0.0)):>5.1f}%  "
-            f"{float(item.get('used_plus_units', 0.0)):>11.2f}  "
-            f"{float(item.get('remaining_plus_units', 0.0)):>13.2f}  "
-            f"{format_local_timestamp(item.get('resets_at')):<24}"
-            f"{str(item.get('plan_type', '-'))}"
-        )
+    latest_capture = max(
+        (str(item.get("captured_at", "")) for item in latest_by_window if item.get("captured_at")),
+        default="",
+    )
+
+    rows = [
+        "╭" + ("─" * (width - 2)) + "╮",
+        pad_box_line(f" >_ OpenAI Codex Usage (v{version})", width),
+        pad_box_line("", width),
+        pad_box_line(" Local snapshot from Codex session logs", width),
+        pad_box_line("", width),
+        build_summary_line("Plan:", f"{plan_type} ({plus_multiplier:.0f}x Plus)", width),
+        build_summary_line("Latest capture:", format_local_timestamp(latest_capture), width),
+    ]
+
+    latest_map = {str(item.get("window", "")): item for item in latest_by_window}
+    for window_name in WINDOW_NAMES:
+        item = latest_map.get(window_name)
+        if item is None:
+            continue
+        rows.append(build_summary_line(f"{window_display_name(window_name)}:", format_limit_line(item), width))
+
+    rows.append("╰" + ("─" * (width - 2)) + "╯")
     return "\n".join(rows)
 
 
@@ -452,10 +532,17 @@ def render_report(data_dir: Path, history_limit: int | None = None) -> str:
     snapshots = sort_snapshots_desc(load_snapshots(data_dir))
     if not snapshots:
         snapshots_path = data_dir / "snapshots.ndjson"
-        return (
-            "No snapshots recorded yet.\n"
-            f"Expected snapshot file: {snapshots_path}\n"
-            "Run `python3 codex_usage_monitor.py check --dry-run` to validate source data."
+        width = min(max(shutil.get_terminal_size(fallback=(96, 24)).columns, 76), 110)
+        return "\n".join(
+            [
+                "╭" + ("─" * (width - 2)) + "╮",
+                pad_box_line(f" >_ OpenAI Codex Usage (v{read_codex_version()})", width),
+                pad_box_line("", width),
+                pad_box_line(" No snapshots recorded yet.", width),
+                pad_box_line(f" Expected: {snapshots_path}", width),
+                pad_box_line(" Run `python3 codex_usage_monitor.py bootstrap` to create the first snapshot.", width),
+                "╰" + ("─" * (width - 2)) + "╯",
+            ]
         )
 
     latest_by_window: list[dict[str, Any]] = []
@@ -469,9 +556,9 @@ def render_report(data_dir: Path, history_limit: int | None = None) -> str:
         if len(seen_windows) == len(WINDOW_NAMES):
             break
 
+    latest_by_window = sorted(latest_by_window, key=lambda item: str(item.get("window", "")))
     sections = [
-        "Latest snapshots",
-        format_latest_table(sorted(latest_by_window, key=lambda item: str(item.get("window", "")))),
+        render_codex_style_summary(latest_by_window),
         "",
         "Recent history",
         format_history_table(snapshots[:limit]),
