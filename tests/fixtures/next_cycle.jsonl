@@ -1,0 +1,1 @@
+{"timestamp":"2026-04-17T12:47:59.563Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":35.0,"window_minutes":300,"resets_at":4000},"secondary":{"used_percent":60.0,"window_minutes":10080,"resets_at":4500},"credits":null,"plan_type":"pro"}}}

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import codex_usage_monitor as monitor
+
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+class CodexUsageMonitorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.sessions_dir = self.root / "sessions"
+        self.data_dir = self.root / "data"
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def copy_fixture(self, fixture_name: str, target_name: str, mtime: int) -> Path:
+        target = self.sessions_dir / target_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text((FIXTURES_DIR / fixture_name).read_text(encoding="utf-8"), encoding="utf-8")
+        os.utime(target, (mtime, mtime))
+        return target
+
+    def load_snapshot_rows(self) -> list[dict]:
+        snapshots_path = self.data_dir / "snapshots.ndjson"
+        if not snapshots_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in snapshots_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def write_config(self, plus_multiplier: float) -> None:
+        config = monitor.DEFAULT_CONFIG.copy()
+        config["plus_multiplier"] = plus_multiplier
+        (self.data_dir / "config.json").write_text(
+            json.dumps(config, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_check_creates_snapshots_for_both_windows_and_dedupes(self) -> None:
+        self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
+
+        result = monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["new_snapshots"]), 2)
+
+        rows = self.load_snapshot_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["used_plus_units"], 7.0)
+        self.assertEqual(rows[0]["remaining_plus_units"], 13.0)
+
+        second_result = monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
+        self.assertEqual(second_result["new_snapshots"], [])
+        self.assertEqual(len(self.load_snapshot_rows()), 2)
+
+    def test_invalid_and_null_events_are_skipped(self) -> None:
+        self.copy_fixture("mixed_noise.jsonl", "2026/04/17/noise.jsonl", 100)
+
+        result = monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
+        self.assertEqual(result["status"], "no_rate_limits")
+        self.assertEqual(self.load_snapshot_rows(), [])
+
+    def test_report_shows_latest_and_recent_history(self) -> None:
+        self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
+        self.copy_fixture("next_cycle.jsonl", "2026/04/17/sample-next.jsonl", 200)
+
+        monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
+        monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=3900)
+
+        output = monitor.render_report(self.data_dir, history_limit=4)
+        self.assertIn("Latest snapshots", output)
+        self.assertIn("Recent history", output)
+        self.assertIn("primary", output)
+        self.assertIn("secondary", output)
+
+    def test_new_multiplier_only_affects_new_snapshots(self) -> None:
+        self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
+
+        self.write_config(20.0)
+        monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
+
+        self.copy_fixture("next_cycle.jsonl", "2026/04/17/sample-next.jsonl", 200)
+        self.write_config(40.0)
+        monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=3900)
+
+        rows = self.load_snapshot_rows()
+        primary_rows = [row for row in rows if row["window"] == "primary"]
+        self.assertEqual(len(primary_rows), 2)
+        self.assertEqual(primary_rows[0]["used_plus_units"], 7.0)
+        self.assertEqual(primary_rows[1]["used_plus_units"], 14.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

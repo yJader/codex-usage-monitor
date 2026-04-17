@@ -1,0 +1,3 @@
+not-json
+{"timestamp":"2026-04-17T02:47:59.563Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}
+{"timestamp":"2026-04-17T02:48:15.876Z","type":"event_msg","payload":{"type":"agent_message","message":"noise","phase":"commentary","memory_citation":null}}
