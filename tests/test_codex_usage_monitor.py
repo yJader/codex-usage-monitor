@@ -91,6 +91,26 @@ class CodexUsageMonitorTests(unittest.TestCase):
         self.assertIn("primary", output)
         self.assertIn("secondary", output)
 
+    def test_bootstrap_creates_initial_snapshots_outside_reset_window(self) -> None:
+        self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
+
+        result = monitor.run_bootstrap(self.sessions_dir, self.data_dir, now_epoch=1000)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["new_snapshots"]), 2)
+
+        rows = self.load_snapshot_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["capture_reason"] for row in rows}, {"install"})
+
+    def test_bootstrap_skips_when_snapshots_already_exist(self) -> None:
+        self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
+
+        monitor.run_bootstrap(self.sessions_dir, self.data_dir, now_epoch=1000)
+        result = monitor.run_bootstrap(self.sessions_dir, self.data_dir, now_epoch=1001)
+
+        self.assertEqual(result["status"], "skipped_existing_snapshots")
+        self.assertEqual(len(self.load_snapshot_rows()), 2)
+
     def test_new_multiplier_only_affects_new_snapshots(self) -> None:
         self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
 

@@ -191,7 +191,8 @@ def build_snapshot(
     source_event_timestamp: str,
     now: datetime,
     plus_multiplier: float,
-    refresh_window_seconds: int,
+    refresh_window_seconds: int | None,
+    capture_reason: str,
 ) -> dict[str, Any] | None:
     used_percent_raw = window_data.get("used_percent")
     resets_at_raw = window_data.get("resets_at")
@@ -206,13 +207,15 @@ def build_snapshot(
     except (TypeError, ValueError):
         return None
 
-    seconds_until_reset = resets_at - int(now.timestamp())
-    if not 0 < seconds_until_reset <= refresh_window_seconds:
-        return None
+    if refresh_window_seconds is not None:
+        seconds_until_reset = resets_at - int(now.timestamp())
+        if not 0 < seconds_until_reset <= refresh_window_seconds:
+            return None
 
     remaining_percent = clamp_percent(100.0 - used_percent)
     return {
         "captured_at": isoformat_z(now),
+        "capture_reason": capture_reason,
         "window": window_name,
         "used_percent": used_percent,
         "window_minutes": window_minutes,
@@ -302,6 +305,7 @@ def run_check(
             now=now,
             plus_multiplier=plus_multiplier,
             refresh_window_seconds=refresh_window_seconds,
+            capture_reason="pre_reset",
         )
         if snapshot is None:
             continue
@@ -316,6 +320,76 @@ def run_check(
         if new_snapshots:
             append_snapshots(data_dir, new_snapshots)
         save_state(data_dir, state)
+
+    return {
+        "status": "ok",
+        "new_snapshots": new_snapshots,
+        "latest_rate_limits": latest.rate_limits,
+        "source_event_timestamp": latest.source_event_timestamp,
+        "plus_multiplier": plus_multiplier,
+    }
+
+
+def run_bootstrap(
+    sessions_dir: Path,
+    data_dir: Path,
+    *,
+    now_epoch: int | None = None,
+    plus_multiplier_override: float | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    now = utc_now(now_epoch)
+    config = load_config(data_dir, create=True)
+    plus_multiplier = float(
+        plus_multiplier_override
+        if plus_multiplier_override is not None
+        else config.get("plus_multiplier", DEFAULT_CONFIG["plus_multiplier"])
+    )
+    scan_recent_files = int(config.get("scan_recent_files", DEFAULT_CONFIG["scan_recent_files"]))
+    latest = extract_latest_rate_limits(sessions_dir, scan_recent_files)
+    state = load_state(data_dir)
+    state["plus_multiplier"] = plus_multiplier
+    state["updated_at"] = isoformat_z(now)
+
+    existing_snapshots = load_snapshots(data_dir)
+    if existing_snapshots and not force:
+        save_state(data_dir, state)
+        return {
+            "status": "skipped_existing_snapshots",
+            "new_snapshots": [],
+            "latest_rate_limits": state.get("last_seen_rate_limits"),
+            "plus_multiplier": plus_multiplier,
+        }
+
+    if latest is None:
+        save_state(data_dir, state)
+        return {"status": "no_rate_limits", "new_snapshots": [], "latest_rate_limits": None}
+
+    state["last_seen_rate_limits"] = latest.rate_limits
+    state["last_seen_source_event_timestamp"] = latest.source_event_timestamp
+
+    new_snapshots: list[dict[str, Any]] = []
+    for window_name in WINDOW_NAMES:
+        window_data = latest.rate_limits.get(window_name)
+        if not isinstance(window_data, dict):
+            continue
+        snapshot = build_snapshot(
+            window_name=window_name,
+            window_data=window_data,
+            rate_limits=latest.rate_limits,
+            source_event_timestamp=latest.source_event_timestamp,
+            now=now,
+            plus_multiplier=plus_multiplier,
+            refresh_window_seconds=None,
+            capture_reason="install",
+        )
+        if snapshot is None:
+            continue
+        new_snapshots.append(snapshot)
+
+    if new_snapshots:
+        append_snapshots(data_dir, new_snapshots)
+    save_state(data_dir, state)
 
     return {
         "status": "ok",
@@ -416,6 +490,16 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("--plus-multiplier", type=float, default=None)
     check_parser.add_argument("--dry-run", action="store_true")
 
+    bootstrap_parser = subparsers.add_parser(
+        "bootstrap",
+        help="Capture an initial snapshot immediately, without waiting for the reset window.",
+    )
+    bootstrap_parser.add_argument("--sessions-dir", type=Path, default=DEFAULT_SESSIONS_DIR)
+    bootstrap_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    bootstrap_parser.add_argument("--now-epoch", type=int, default=None)
+    bootstrap_parser.add_argument("--plus-multiplier", type=float, default=None)
+    bootstrap_parser.add_argument("--force", action="store_true")
+
     report_parser = subparsers.add_parser("report", help="Show the latest snapshots and recent history.")
     report_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     report_parser.add_argument("--history-limit", type=int, default=None)
@@ -441,6 +525,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "report":
         print(render_report(args.data_dir, args.history_limit))
+        return 0
+
+    if args.command == "bootstrap":
+        result = run_bootstrap(
+            sessions_dir=args.sessions_dir,
+            data_dir=args.data_dir,
+            now_epoch=args.now_epoch,
+            plus_multiplier_override=args.plus_multiplier,
+            force=args.force,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
         return 0
 
     parser.error(f"unsupported command: {args.command}")

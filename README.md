@@ -28,6 +28,7 @@ zsh install_launchd.sh
 
 安装脚本会自动完成以下操作：
 
+- 立即采集一轮当前用量快照，让 `report` 安装后立刻有结果。
 - 生成 `~/Library/LaunchAgents/local.codex-usage-monitor.plist`
 - 用 `launchctl` 注册任务
 - 立即触发一次后台执行
@@ -38,6 +39,12 @@ zsh install_launchd.sh
 
 ```bash
 python3 codex_usage_monitor.py check --dry-run
+```
+
+立即补采当前快照，不等刷新前窗口：
+
+```bash
+python3 codex_usage_monitor.py bootstrap
 ```
 
 查看当前摘要和最近历史：
@@ -78,6 +85,7 @@ zsh uninstall_launchd.sh
 每条 `snapshots.ndjson` 记录包含：
 
 - `captured_at`: 采集时间。
+- `capture_reason`: 采集原因，`install` 表示安装时立即采集，`pre_reset` 表示刷新前自动采集。
 - `window`: 窗口类型，取值为 `primary` 或 `secondary`。
 - `used_percent`: 当前窗口已使用百分比。
 - `window_minutes`: 窗口时长，单位分钟。
