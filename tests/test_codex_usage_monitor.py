@@ -71,6 +71,28 @@ class CodexUsageMonitorTests(unittest.TestCase):
         self.assertEqual(second_result["new_snapshots"], [])
         self.assertEqual(len(self.load_snapshot_rows()), 2)
 
+    def test_check_records_both_windows_when_only_one_window_triggers(self) -> None:
+        session = self.sessions_dir / "2026/04/17/weekly-only.jsonl"
+        session.parent.mkdir(parents=True, exist_ok=True)
+        session.write_text(
+            (
+                '{"timestamp":"2026-04-17T12:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,'
+                '"rate_limits":{"limit_id":"codex","limit_name":null,'
+                '"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":5000},'
+                '"secondary":{"used_percent":20.0,"window_minutes":10080,"resets_at":2500},'
+                '"credits":null,"plan_type":"pro"}}}\n'
+            ),
+            encoding="utf-8",
+        )
+
+        result = monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["new_snapshots"]), 2)
+
+        rows = self.load_snapshot_rows()
+        self.assertEqual({row["window"] for row in rows}, {"primary", "secondary"})
+        self.assertEqual({tuple(row["trigger_windows"]) for row in rows}, {("secondary",)})
+
     def test_invalid_and_null_events_are_skipped(self) -> None:
         self.copy_fixture("mixed_noise.jsonl", "2026/04/17/noise.jsonl", 100)
 
@@ -85,12 +107,36 @@ class CodexUsageMonitorTests(unittest.TestCase):
         monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=1800)
         monitor.run_check(self.sessions_dir, self.data_dir, now_epoch=3900)
 
-        output = monitor.render_report(self.data_dir, history_limit=4)
+        output = monitor.render_report(self.data_dir, history_limit=4, sessions_dir=self.sessions_dir)
         self.assertIn("OpenAI Codex Usage", output)
         self.assertIn("5h limit", output)
         self.assertIn("Weekly limit", output)
         self.assertIn("Recent history", output)
         self.assertIn("pre-reset", output)
+        self.assertIn("5h limit                  Weekly limit", output)
+
+    def test_report_summary_prefers_latest_local_rate_limits(self) -> None:
+        self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)
+        monitor.run_bootstrap(self.sessions_dir, self.data_dir, now_epoch=1000)
+
+        newer_session = self.sessions_dir / "2026/04/17/live-now.jsonl"
+        newer_session.parent.mkdir(parents=True, exist_ok=True)
+        newer_session.write_text(
+            (
+                '{"timestamp":"2026-04-17T12:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,'
+                '"rate_limits":{"limit_id":"codex","limit_name":null,'
+                '"primary":{"used_percent":22.0,"window_minutes":300,"resets_at":5000},'
+                '"secondary":{"used_percent":33.0,"window_minutes":10080,"resets_at":6000},'
+                '"credits":null,"plan_type":"pro"}}}\n'
+            ),
+            encoding="utf-8",
+        )
+        os.utime(newer_session, (200, 200))
+
+        output = monitor.render_report(self.data_dir, history_limit=4, sessions_dir=self.sessions_dir)
+        self.assertIn("Latest local event", output)
+        self.assertIn("78% left", output)
+        self.assertIn("67% left", output)
 
     def test_bootstrap_creates_initial_snapshots_outside_reset_window(self) -> None:
         self.copy_fixture("near_reset.jsonl", "2026/04/17/sample.jsonl", 100)

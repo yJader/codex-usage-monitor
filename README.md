@@ -53,6 +53,12 @@ python3 codex_usage_monitor.py bootstrap
 python3 codex_usage_monitor.py report
 ```
 
+如果你想显式指定日志目录，也可以：
+
+```bash
+python3 codex_usage_monitor.py report --sessions-dir ~/.codex/sessions
+```
+
 卸载后台任务：
 
 ```bash
@@ -106,8 +112,8 @@ python3 codex_usage_monitor.py report
 
 它会输出两部分：
 
-- `Latest snapshots`: 当前两个窗口各自最新的一条记录。
-- `Recent history`: 最近若干条历史快照，按时间倒序排列。
+- 顶部盒子摘要：优先显示最新本地 `rate_limits` 事件，所以会尽量跟 Codex `/status` 更接近。
+- `Recent history`: 最近若干条已落盘快照，按 `captured_at` 聚合；每行同时展示 `5h limit` 和 `Weekly limit`。
 
 如果你想自己做进一步分析，也可以直接查看原始文件：
 

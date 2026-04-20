@@ -311,13 +311,14 @@ def run_check(
     state["last_seen_rate_limits"] = latest.rate_limits
     state["last_seen_source_event_timestamp"] = latest.source_event_timestamp
 
-    new_snapshots: list[dict[str, Any]] = []
     recorded_snapshots = state.setdefault("recorded_snapshots", {})
+    trigger_keys: list[str] = []
+    trigger_windows: list[str] = []
     for window_name in WINDOW_NAMES:
         window_data = latest.rate_limits.get(window_name)
         if not isinstance(window_data, dict):
             continue
-        snapshot = build_snapshot(
+        trigger_snapshot = build_snapshot(
             window_name=window_name,
             window_data=window_data,
             rate_limits=latest.rate_limits,
@@ -327,14 +328,39 @@ def run_check(
             refresh_window_seconds=refresh_window_seconds,
             capture_reason="pre_reset",
         )
-        if snapshot is None:
+        if trigger_snapshot is None:
             continue
-        snapshot_key = f"{window_name}:{snapshot['resets_at']}"
+        snapshot_key = f"{window_name}:{trigger_snapshot['resets_at']}"
         if snapshot_key in recorded_snapshots:
             continue
-        new_snapshots.append(snapshot)
+        trigger_keys.append(snapshot_key)
+        trigger_windows.append(window_name)
+
+    new_snapshots: list[dict[str, Any]] = []
+    if trigger_keys:
+        for window_name in WINDOW_NAMES:
+            window_data = latest.rate_limits.get(window_name)
+            if not isinstance(window_data, dict):
+                continue
+            snapshot = build_snapshot(
+                window_name=window_name,
+                window_data=window_data,
+                rate_limits=latest.rate_limits,
+                source_event_timestamp=latest.source_event_timestamp,
+                now=now,
+                plus_multiplier=plus_multiplier,
+                refresh_window_seconds=None,
+                capture_reason="pre_reset",
+            )
+            if snapshot is None:
+                continue
+            snapshot["trigger_windows"] = trigger_windows
+            new_snapshots.append(snapshot)
+
         if not dry_run:
-            recorded_snapshots[snapshot_key] = snapshot["captured_at"]
+            captured_at = isoformat_z(now)
+            for snapshot_key in trigger_keys:
+                recorded_snapshots[snapshot_key] = captured_at
 
     if not dry_run:
         if new_snapshots:
@@ -429,6 +455,44 @@ def sort_snapshots_desc(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]
     return sorted(snapshots, key=sort_key, reverse=True)
 
 
+def build_live_summary_items(
+    latest: LatestRateLimits,
+    plus_multiplier: float,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for window_name in WINDOW_NAMES:
+        window_data = latest.rate_limits.get(window_name)
+        if not isinstance(window_data, dict):
+            continue
+        snapshot = build_snapshot(
+            window_name=window_name,
+            window_data=window_data,
+            rate_limits=latest.rate_limits,
+            source_event_timestamp=latest.source_event_timestamp,
+            now=parse_timestamp(latest.source_event_timestamp) or utc_now(),
+            plus_multiplier=plus_multiplier,
+            refresh_window_seconds=None,
+            capture_reason="live",
+        )
+        if snapshot is not None:
+            items.append(snapshot)
+    return items
+
+
+def latest_snapshot_items(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    latest_by_window: list[dict[str, Any]] = []
+    seen_windows: set[str] = set()
+    for item in snapshots:
+        window_name = str(item.get("window", ""))
+        if window_name in seen_windows:
+            continue
+        seen_windows.add(window_name)
+        latest_by_window.append(item)
+        if len(seen_windows) == len(WINDOW_NAMES):
+            break
+    return sorted(latest_by_window, key=lambda item: str(item.get("window", "")))
+
+
 def render_progress_bar(left_percent: float, width: int = 20) -> str:
     clamped = clamp_percent(left_percent)
     filled = int(round(clamped / 100.0 * width))
@@ -449,6 +513,8 @@ def capture_reason_display_name(value: str) -> str:
         return "install"
     if value == "pre_reset":
         return "pre-reset"
+    if value == "live":
+        return "live"
     return value
 
 
@@ -471,21 +537,46 @@ def format_limit_line(item: dict[str, Any]) -> str:
     )
 
 
-def format_history_table(items: list[dict[str, Any]]) -> str:
-    header = "captured_at   reason     window         used   left   plus-left  resets  plan"
-    rows = [header, "-" * len(header)]
+def format_history_cell(item: dict[str, Any] | None) -> str:
+    if item is None:
+        return "-"
+    used_percent = float(item.get("used_percent", 0.0))
+    left_percent = clamp_percent(100.0 - used_percent)
+    remaining_plus = float(item.get("remaining_plus_units", 0.0))
+    return f"{left_percent:.0f}% left / {remaining_plus:.1f}+ / {format_local_clock(item.get('resets_at'))}"
+
+
+def grouped_history_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[str] = []
     for item in items:
-        used_percent = float(item.get("used_percent", 0.0))
-        left_percent = clamp_percent(100.0 - used_percent)
+        captured_at = str(item.get("captured_at", ""))
+        if not captured_at:
+            continue
+        if captured_at not in groups:
+            ordered_keys.append(captured_at)
+            groups[captured_at] = {
+                "captured_at": captured_at,
+                "capture_reason": item.get("capture_reason", "-"),
+                "plan_type": item.get("plan_type", "-"),
+                "windows": {},
+            }
+        window_name = str(item.get("window", ""))
+        groups[captured_at]["windows"][window_name] = item
+    return [groups[key] for key in ordered_keys]
+
+
+def format_history_table(items: list[dict[str, Any]], limit: int) -> str:
+    header = "captured_at   reason     5h limit                  Weekly limit              plan"
+    rows = [header, "-" * len(header)]
+    for group in grouped_history_items(items)[:limit]:
+        windows = group.get("windows", {})
         rows.append(
-            f"{format_local_clock(item.get('captured_at')):<13}"
-            f"{capture_reason_display_name(str(item.get('capture_reason', '-'))):<11}"
-            f"{window_display_name(str(item.get('window', '-'))):<15}"
-            f"{used_percent:>5.1f}%  "
-            f"{left_percent:>5.1f}%  "
-            f"{float(item.get('remaining_plus_units', 0.0)):>9.1f}  "
-            f"{format_local_clock(item.get('resets_at')):<6}"
-            f"{str(item.get('plan_type', '-'))}"
+            f"{format_local_clock(group.get('captured_at')):<13}"
+            f"{capture_reason_display_name(str(group.get('capture_reason', '-'))):<11}"
+            f"{format_history_cell(windows.get('primary')):<26}"
+            f"{format_history_cell(windows.get('secondary')):<26}"
+            f"{str(group.get('plan_type', '-'))}"
         )
     return "\n".join(rows)
 
@@ -507,10 +598,10 @@ def render_codex_style_summary(latest_by_window: list[dict[str, Any]]) -> str:
         "╭" + ("─" * (width - 2)) + "╮",
         pad_box_line(f" >_ OpenAI Codex Usage (v{version})", width),
         pad_box_line("", width),
-        pad_box_line(" Local snapshot from Codex session logs", width),
+        pad_box_line(" Latest local rate_limits from Codex session logs", width),
         pad_box_line("", width),
         build_summary_line("Plan:", f"{plan_type} ({plus_multiplier:.0f}x Plus)", width),
-        build_summary_line("Latest capture:", format_local_timestamp(latest_capture), width),
+        build_summary_line("Latest local event:", format_local_timestamp(latest_capture), width),
     ]
 
     latest_map = {str(item.get("window", "")): item for item in latest_by_window}
@@ -524,44 +615,58 @@ def render_codex_style_summary(latest_by_window: list[dict[str, Any]]) -> str:
     return "\n".join(rows)
 
 
-def render_report(data_dir: Path, history_limit: int | None = None) -> str:
+def render_report(
+    data_dir: Path,
+    history_limit: int | None = None,
+    sessions_dir: Path = DEFAULT_SESSIONS_DIR,
+) -> str:
     config = load_config(data_dir, create=False)
     limit = history_limit or int(
         config.get("report_history_limit", DEFAULT_CONFIG["report_history_limit"])
     )
+    plus_multiplier = float(config.get("plus_multiplier", DEFAULT_CONFIG["plus_multiplier"]))
+    scan_recent_files = int(config.get("scan_recent_files", DEFAULT_CONFIG["scan_recent_files"]))
     snapshots = sort_snapshots_desc(load_snapshots(data_dir))
-    if not snapshots:
+    latest = extract_latest_rate_limits(sessions_dir, scan_recent_files)
+    if latest is not None:
+        latest_by_window = build_live_summary_items(latest, plus_multiplier)
+    else:
+        state = load_state(data_dir)
+        last_seen_rate_limits = state.get("last_seen_rate_limits")
+        last_seen_timestamp = state.get("last_seen_source_event_timestamp")
+        if isinstance(last_seen_rate_limits, dict) and isinstance(last_seen_timestamp, str):
+            latest_by_window = build_live_summary_items(
+                LatestRateLimits(
+                    rate_limits=last_seen_rate_limits,
+                    source_event_timestamp=last_seen_timestamp,
+                ),
+                plus_multiplier,
+            )
+        else:
+            latest_by_window = latest_snapshot_items(snapshots)
+
+    if not latest_by_window:
         snapshots_path = data_dir / "snapshots.ndjson"
         width = min(max(shutil.get_terminal_size(fallback=(96, 24)).columns, 76), 110)
-        return "\n".join(
+        summary = "\n".join(
             [
                 "╭" + ("─" * (width - 2)) + "╮",
                 pad_box_line(f" >_ OpenAI Codex Usage (v{read_codex_version()})", width),
                 pad_box_line("", width),
-                pad_box_line(" No snapshots recorded yet.", width),
-                pad_box_line(f" Expected: {snapshots_path}", width),
+                pad_box_line(" No local rate_limits found yet.", width),
+                pad_box_line(f" Expected snapshot file: {snapshots_path}", width),
                 pad_box_line(" Run `python3 codex_usage_monitor.py bootstrap` to create the first snapshot.", width),
                 "╰" + ("─" * (width - 2)) + "╯",
             ]
         )
+    else:
+        summary = render_codex_style_summary(latest_by_window)
 
-    latest_by_window: list[dict[str, Any]] = []
-    seen_windows: set[str] = set()
-    for item in snapshots:
-        window_name = str(item.get("window", ""))
-        if window_name in seen_windows:
-            continue
-        seen_windows.add(window_name)
-        latest_by_window.append(item)
-        if len(seen_windows) == len(WINDOW_NAMES):
-            break
-
-    latest_by_window = sorted(latest_by_window, key=lambda item: str(item.get("window", "")))
     sections = [
-        render_codex_style_summary(latest_by_window),
+        summary,
         "",
         "Recent history",
-        format_history_table(snapshots[:limit]),
+        format_history_table(snapshots, limit) if snapshots else "No stored snapshots yet.",
     ]
     return "\n".join(sections)
 
@@ -589,6 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     report_parser = subparsers.add_parser("report", help="Show the latest snapshots and recent history.")
     report_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    report_parser.add_argument("--sessions-dir", type=Path, default=DEFAULT_SESSIONS_DIR)
     report_parser.add_argument("--history-limit", type=int, default=None)
 
     return parser
@@ -611,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "report":
-        print(render_report(args.data_dir, args.history_limit))
+        print(render_report(args.data_dir, args.history_limit, args.sessions_dir))
         return 0
 
     if args.command == "bootstrap":
